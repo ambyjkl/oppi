@@ -1,27 +1,26 @@
 /**
- * oppi: Pi with tools and a prompt rebuilt from the Harness Leaderboard trajectory findings.
+ * oppi: a Pi extension that wraps Pi's four default tools and replaces the generic part of its system prompt.
  *
- * Load with `pi --extension oppi.ts` (or the `oppi` launcher). One self-contained file, so a harness
- * runner only has to upload it. It replaces Pi's four default tools and its system prompt:
- *
- *   bash   default timeout, stated in the tool description and in the result; on timeout only the
- *          foreground command is stopped, background jobs (`cmd &`, nohup, setsid, daemons) keep
- *          running; output goes to a file, so a chatty background job can neither block the call nor
- *          die of SIGPIPE; long output keeps 1/3 head + 2/3 tail, cut on line boundaries, with the
- *          full output saved and a `sed -n` hint; carriage-return progress bars are collapsed.
+ *   prompt a short preamble instead of Pi's preamble, tool list, rules and docs. Everything else Pi puts in
+ *          the prompt (project context, skills, appended text, other extensions' sections and guidelines,
+ *          model, cwd) stays, and a custom prompt (SYSTEM.md, --system-prompt, a subagent's) is left alone.
+ *   bash   Pi's bash, plus a default timeout and shorter results: long output keeps 1/3 head + 2/3 tail, cut
+ *          on line boundaries, with the full output saved in /tmp/<session id>/tool-output; progress bars
+ *          that use carriage returns are collapsed. Runs sequentially, so tool calls in the same message
+ *          take effect in order (https://github.com/earendil-works/pi/issues/11950).
  *   read   Pi's read, but an image result names its file.
  *   edit   Pi's multi-edit, but the result shows the changed lines (no bare "success").
  *   write  Pi's write, but the result says what was written.
- *   all    common argument aliases (file_path, cmd, old_string, ...) are accepted; anything else
- *          fails with Pi's validation error, which names the expected parameter.
+ *   all    common argument aliases (file_path, cmd, old_string, ...) are accepted; a missing argument is
+ *          reported with every parameter the tool takes.
  *
- * Settings (environment): OPPI_BASH_TIMEOUT (seconds, default 300), OPPI_MAX_OUTPUT_CHARS (default
- * 12000), OPPI_OUTPUT_DIR (default /tmp/oppi-output).
+ * Settings (environment): OPPI_BASH_TIMEOUT (seconds, default 300), OPPI_MAX_OUTPUT_CHARS (default 12000).
  */
-import { spawn, spawnSync } from "node:child_process";
-import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { closeSync, copyFileSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+	createBashToolDefinition,
 	createEditToolDefinition,
 	createReadToolDefinition,
 	createWriteToolDefinition,
@@ -34,25 +33,33 @@ const num = (name: string, fallback: number) => {
 	return Number.isFinite(value) && value > 0 ? value : fallback;
 };
 const DEFAULT_TIMEOUT_S = num("OPPI_BASH_TIMEOUT", 300);
-const MAX_TIMEOUT_S = 24 * 3600;
 const MAX_OUTPUT_CHARS = num("OPPI_MAX_OUTPUT_CHARS", 12_000);
-const OUTPUT_DIR = process.env.OPPI_OUTPUT_DIR || "/tmp/oppi-output";
-const KILL_GRACE_MS = 2_000;
+/** Larger output files are not loaded whole: only this much, half from each end. */
+const MAX_READ_BYTES = 1024 * 1024;
 const EDIT_SNIPPET_CHARS = 3_000;
 
 // ---------------------------------------------------------------------------------------------
 // System prompt
 // ---------------------------------------------------------------------------------------------
 
-export function systemPrompt(cwd: string, contextFiles: { path: string; content: string }[] = []): string {
-	const parts = [
-		`You are an autonomous coding agent working in a terminal. Work until task fully done, verify results meets every requirement, then reply with short summary. Make reasonable assumptions on minor points and state them. Ask only when the answer would materially change the work, or before destructive or irreversible actions.
+const PREAMBLE =
+	"You are a coding agent running in Pi. Carry requested changes through to completion and verify them; " +
+	"if asked a question or for a review, answer without making changes. " +
+	"Make reasonable assumptions on minor points and state them. " +
+	"Ask only when the answer would materially change the work, or before destructive or irreversible actions.";
 
-Use the facts the task and its files give you (dates, versions, paths, data) over your own assumptions.`,
-	];
-	for (const file of contextFiles) parts.push(`Instructions from ${file.path}:\n${file.content}`);
-	parts.push(`Working directory: ${cwd}`);
-	return parts.join("\n\n");
+/**
+ * Edits Pi's prompt options in place, so Pi still renders, diffs and caches the sections itself.
+ * With a custom prompt Pi leaves out its tools, rules and docs sections; the rules that other
+ * extensions contributed are put back.
+ */
+export function applyPrompt(options: any): void {
+	if (options.customPrompt) return;
+	options.customPrompt = PREAMBLE;
+	const active: string[] = (options.selectedTools ?? []).filter((name: string) => !options.hiddenTools?.includes(name));
+	const rules = [...active.flatMap((name) => options.toolGuidelines?.[name] ?? []), ...(options.promptGuidelines ?? [])];
+	const unique = [...new Set(rules.map((rule: string) => rule.trim()).filter(Boolean))];
+	if (unique.length > 0 && !options.sections.rules) options.sections.rules = unique.map((rule) => `- ${rule}`).join("\n");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -113,162 +120,60 @@ const countLines = (text: string) => (text === "" ? 0 : text.split("\n").length 
 
 /**
  * Cut `text` to about `limit` chars, keeping 1/3 head and 2/3 tail on line boundaries, with a marker
- * in the middle. `fullPath` is where the complete output is saved.
+ * in the middle. `saved` says where the complete output is. `partial`: `text` already lacks its middle,
+ * so line numbers and counts would be wrong.
  */
-export function truncateMiddle(text: string, limit: number, fullPath?: string): { text: string; truncated: boolean } {
-	if (text.length <= limit) return { text, truncated: false };
+export function truncateMiddle(text: string, limit: number, saved: string, partial = false): string {
+	if (text.length <= limit) return text;
 	const headBudget = Math.floor(limit / 3);
 	const tailBudget = limit - headBudget;
-	let headEnd = text.lastIndexOf("\n", headBudget);
+	let headEnd = text.lastIndexOf("\n", headBudget) + 1;
 	if (headEnd < headBudget / 2) headEnd = headBudget; // one very long line: cut inside it
-	else headEnd += 1;
-	let tailStart = text.indexOf("\n", text.length - tailBudget);
-	if (tailStart === -1 || tailStart - (text.length - tailBudget) > tailBudget / 2) tailStart = text.length - tailBudget;
-	else tailStart += 1;
+	const earliestTail = text.length - tailBudget;
+	let tailStart = text.indexOf("\n", earliestTail) + 1;
+	if (tailStart === 0 || tailStart - earliestTail > tailBudget / 2) tailStart = earliestTail;
 	const head = text.slice(0, headEnd);
 	const tail = text.slice(tailStart);
-	const firstOmitted = countLines(head) + (head.endsWith("\n") || head === "" ? 1 : 0);
-	const totalLines = countLines(text);
-	const lastOmitted = totalLines - countLines(tail) + (tail.startsWith("\n") ? 0 : text[tailStart - 1] === "\n" ? 0 : 1);
-	const omittedChars = tailStart - headEnd;
-	const where = fullPath
-		? ` Full output (${totalLines} lines): ${fullPath}. Search it with grep -n PATTERN ${fullPath}, or print a range with sed -n 'START,ENDp' ${fullPath}.`
-		: "";
-	const marker = `${head.endsWith("\n") ? "" : "\n"}[... ${omittedChars} chars omitted (lines ${firstOmitted}-${Math.max(firstOmitted, lastOmitted)} of ${totalLines}).${where} ...]\n`;
-	return { text: head + marker + tail, truncated: true };
+	const firstOmitted = head.split("\n").length;
+	const lastOmitted = text.slice(0, tailStart).replace(/\n$/, "").split("\n").length;
+	const omitted = partial
+		? "middle of the output omitted"
+		: `${tailStart - headEnd} chars omitted, lines ${firstOmitted}-${lastOmitted} of ${countLines(text)}`;
+	return `${head}${head.endsWith("\n") ? "" : "\n"}[... ${omitted}. ${saved} ...]\n${tail}`;
 }
 
-// ---------------------------------------------------------------------------------------------
-// Processes
-// ---------------------------------------------------------------------------------------------
-
-const SIGINT_BIT = 1n << 1n; // signal 2 -> bit 1 of the SigIgn mask
-
-/** Pids in process group `pgid` (Linux: /proc; elsewhere: ps). */
-function groupMembers(pgid: number): number[] {
-	if (existsSync("/proc/self/stat")) {
-		const pids: number[] = [];
-		for (const entry of readdirSync("/proc")) {
-			if (!/^\d+$/.test(entry)) continue;
-			try {
-				const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
-				const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-				if (Number(fields[2]) === pgid) pids.push(Number(entry)); // state ppid pgrp ...
-			} catch {}
-		}
-		return pids;
-	}
-	const ps = spawnSync("ps", ["-A", "-o", "pid=,pgid="], { encoding: "utf8" });
-	return (ps.stdout || "")
-		.split("\n")
-		.map((line) => line.trim().split(/\s+/).map(Number))
-		.filter(([pid, group]) => group === pgid && pid > 0)
-		.map(([pid]) => pid);
-}
-
-/**
- * A process the shell started with `&`: a non-interactive shell runs asynchronous commands with
- * SIGINT ignored, and an ignored signal stays ignored across exec. (Linux only; elsewhere: false.)
- */
-function isBackgroundJob(pid: number): boolean {
+/** The text of an output file; of a large one, the start and the end. */
+function readOutput(path: string): { text: string; partial: boolean } {
+	const fd = openSync(path, "r");
 	try {
-		const status = readFileSync(`/proc/${pid}/status`, "utf8");
-		const mask = /SigIgn:\s*([0-9a-f]+)/.exec(status)?.[1];
-		return mask !== undefined && (BigInt(`0x${mask}`) & SIGINT_BIT) !== 0n;
-	} catch {
-		return false;
-	}
-}
-
-const signal = (pid: number, sig: NodeJS.Signals) => {
-	try {
-		process.kill(pid, sig);
-	} catch {}
-};
-
-/** Stop the foreground part of a command: SIGINT to the group (background jobs ignore it), then SIGKILL what is left of the foreground. */
-async function stopForeground(pgid: number, exited: () => boolean): Promise<void> {
-	signal(-pgid, "SIGINT");
-	const deadline = Date.now() + KILL_GRACE_MS;
-	while (!exited() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
-	for (const pid of groupMembers(pgid)) if (!isBackgroundJob(pid)) signal(pid, "SIGKILL");
-	signal(pgid, "SIGKILL"); // the shell itself
-}
-
-let runCounter = 0;
-
-interface ShellRun {
-	exitCode: number | null;
-	signal: NodeJS.Signals | null;
-	timedOut: boolean;
-	aborted: boolean;
-	seconds: number;
-	output: string;
-	outputFile: string;
-}
-
-async function runShell(command: string, cwd: string, timeoutS: number, abort?: AbortSignal): Promise<ShellRun> {
-	mkdirSync(OUTPUT_DIR, { recursive: true });
-	const outputFile = join(OUTPUT_DIR, `run-${process.pid}-${++runCounter}.log`);
-	const fd = openSync(outputFile, "w");
-	const started = Date.now();
-	// stdout and stderr go to a file, not a pipe: a background job that keeps the descriptor can
-	// write to it forever without blocking this call or getting SIGPIPE when the call returns.
-	const child = spawn("bash", ["-c", command], { cwd, detached: true, stdio: ["ignore", fd, fd], env: process.env });
-	closeSync(fd);
-	let exited = false;
-	let timedOut = false;
-	let aborted = false;
-	const done = new Promise<{ code: number | null; sig: NodeJS.Signals | null }>((resolve, reject) => {
-		child.once("error", reject);
-		child.once("exit", (code, sig) => {
-			exited = true;
-			resolve({ code, sig });
-		});
-	});
-	const pgid = child.pid as number;
-	const timer = setTimeout(() => {
-		timedOut = true;
-		void stopForeground(pgid, () => exited);
-	}, timeoutS * 1000);
-	const onAbort = () => {
-		aborted = true;
-		signal(-pgid, "SIGKILL");
-	};
-	abort?.addEventListener("abort", onAbort, { once: true });
-	try {
-		const { code, sig } = await done;
-		const size = statSync(outputFile).size;
-		const buffer = Buffer.alloc(size);
-		const readFd = openSync(outputFile, "r");
-		try {
-			// only what was written up to now: background jobs may keep appending
-			let offset = 0;
-			while (offset < size) {
-				const n = readSync(readFd, buffer, offset, size - offset, offset);
-				if (n <= 0) break;
-				offset += n;
-			}
-		} finally {
-			closeSync(readFd);
-		}
-		return {
-			exitCode: code,
-			signal: sig,
-			timedOut,
-			aborted,
-			seconds: (Date.now() - started) / 1000,
-			output: buffer.toString("utf8"),
-			outputFile,
-		};
+		const size = fstatSync(fd).size;
+		if (size <= MAX_READ_BYTES) return { text: readFileSync(fd, "utf8"), partial: false };
+		const half = MAX_READ_BYTES / 2;
+		const ends = Buffer.alloc(MAX_READ_BYTES);
+		readSync(fd, ends, 0, half, 0);
+		readSync(fd, ends, half, half, size - half);
+		return { text: `${ends.toString("utf8", 0, half)}\n${ends.toString("utf8", half)}`, partial: true };
 	} finally {
-		clearTimeout(timer);
-		abort?.removeEventListener("abort", onAbort);
+		closeSync(fd);
 	}
 }
 
-function formatSeconds(s: number): string {
-	return s < 60 ? `${s.toFixed(1)}s` : `${Math.floor(s / 60)}m${String(Math.round(s % 60)).padStart(2, "0")}s`;
+/** Saves full output for this session: moves the file Pi already wrote, or writes `text`. */
+function saveOutput(sessionId: string, text: string, piFile?: string): string {
+	const dir = join("/tmp", sessionId, "tool-output");
+	mkdirSync(dir, { recursive: true, mode: 0o700 });
+	const path = join(dir, `bash-${randomBytes(4).toString("hex")}.log`);
+	if (!piFile) {
+		writeFileSync(path, text, { mode: 0o600, flag: "wx" });
+		return path;
+	}
+	try {
+		renameSync(piFile, path);
+	} catch {
+		copyFileSync(piFile, path); // TMPDIR on another file system
+		rmSync(piFile, { force: true });
+	}
+	return path;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -276,56 +181,80 @@ function formatSeconds(s: number): string {
 // ---------------------------------------------------------------------------------------------
 
 const bashSchema = Type.Object({
-	command: Type.String({ description: "Bash command to run" }),
+	command: Type.String(),
 	timeout: Type.Optional(Type.Number({ description: `Seconds before the command is stopped (default ${DEFAULT_TIMEOUT_S})` })),
 });
 
-function bashTool() {
+/** Pi throws on timeout and abort, with the output and the reason in the message. Undefined: some other failure. */
+function parseShellError(message: string): { output: string; status: string } | undefined {
+	const at = Math.max(message.lastIndexOf("Command timed out after "), message.lastIndexOf("Command aborted"));
+	if (at === -1 || (at > 0 && !message.startsWith("\n\n", at - 2))) return undefined;
+	return { output: message.slice(0, Math.max(0, at - 2)), status: message.slice(at) };
+}
+
+function bashTool(cwd: string) {
+	const base = createBashToolDefinition(cwd);
+
+	/** The text for the model, and the path of the full output if some of it was left out. */
+	const shape = (ctx: any, raw: string, partial: boolean, notes: string[], piFile?: string) => {
+		let output = collapseCarriageReturns(raw);
+		let fullOutputPath = piFile;
+		if (output.length > MAX_OUTPUT_CHARS || partial) {
+			let saved: string;
+			try {
+				if (partial && !piFile) throw new Error("Pi could not write its output file");
+				fullOutputPath = saveOutput(ctx.sessionManager.getSessionId(), raw, piFile);
+				saved = `Full output: ${fullOutputPath}`;
+			} catch (error) {
+				saved = piFile ? `Full output: ${piFile}` : `Could not save the full output: ${error instanceof Error ? error.message : error}`;
+			}
+			output = output.length > MAX_OUTPUT_CHARS ? truncateMiddle(output, MAX_OUTPUT_CHARS, saved, partial) : `${output}\n[${saved}]`;
+		} else if (piFile) {
+			rmSync(piFile, { force: true }); // only progress bars were cut
+			fullOutputPath = undefined;
+		}
+		const body = output.trim() === "" ? "(no output)" : output.replace(/\n+$/, "");
+		const text = [body, ...notes.map((note) => `[${note}]`)].join("\n");
+		return { content: [{ type: "text" as const, text }], fullOutputPath };
+	};
+
 	return {
-		name: "bash",
-		label: "bash",
-		description: `Run in fresh shell in cwd; return combined stdout+err. Only foreground stopped after ${DEFAULT_TIMEOUT_S}s by default. Output over ${MAX_OUTPUT_CHARS} chars keeps start and end, full output is saved to a file.`,
-		promptSnippet: "Run bash commands",
+		...base,
+		executionMode: "sequential" as const,
+		description: `Run in fresh shell in cwd; return combined stdout+err. Stopped after ${DEFAULT_TIMEOUT_S}s by default. Output over ${MAX_OUTPUT_CHARS} chars keeps start and end, full output is saved to a file.`,
+		promptGuidelines: [],
 		parameters: bashSchema,
 		prepareArguments: (args: unknown) => {
 			const out = alias(args, { cmd: "command", script: "command", timeout_seconds: "timeout", timeoutSeconds: "timeout", timeout_sec: "timeout" }) as Record<string, unknown>;
 			if (out && typeof out.timeout === "string" && /^\d+(\.\d+)?$/.test(out.timeout)) out.timeout = Number(out.timeout);
 			return requireArgs("bash", out, { command: "string", timeout: "seconds" }, ["command"]);
 		},
-		async execute(_id: string, params: { command: string; timeout?: number }, abort: AbortSignal | undefined, _onUpdate: unknown, ctx: { cwd?: string } | undefined) {
-			const requested = params.timeout;
-			if (requested !== undefined && (!Number.isFinite(requested) || requested <= 0)) {
-				throw new Error(`Invalid timeout ${requested}: give a positive number of seconds (default ${DEFAULT_TIMEOUT_S}, max ${MAX_TIMEOUT_S}).`);
-			}
-			const timeoutS = Math.min(requested ?? DEFAULT_TIMEOUT_S, MAX_TIMEOUT_S);
-			const cwd = ctx?.cwd || process.cwd();
-			if (!existsSync(cwd)) throw new Error(`Working directory does not exist: ${cwd}`);
-			const run = await runShell(params.command, cwd, timeoutS, abort);
-			let fullPath: string | undefined;
-			let output = collapseCarriageReturns(run.output);
-			if (output.length > MAX_OUTPUT_CHARS) {
-				fullPath = run.outputFile.replace(/\.log$/, ".full.log");
-				copyFileSync(run.outputFile, fullPath); // a snapshot: background jobs may still append to the original
-			}
-			try {
-				unlinkSync(run.outputFile);
-			} catch {}
-			output = truncateMiddle(output, MAX_OUTPUT_CHARS, fullPath).text;
-			const notes: string[] = [];
-			if (run.aborted) notes.push("[command aborted]");
-			else if (run.timedOut)
-				notes.push(
-					`[timed out after ${formatSeconds(timeoutS)}]`,
-				);
-			else if (run.exitCode !== 0) notes.push(run.exitCode === null ? `[killed by ${run.signal}]` : `[exit code ${run.exitCode}]`);
-			if (!run.timedOut && run.seconds >= 30) notes.push(`[took ${formatSeconds(run.seconds)}]`);
-			const body = output.trim() === "" ? "(no output)" : output.replace(/\n+$/, "");
-			const text = notes.length ? `${body}\n${notes.join(" ")}` : body;
-			return {
-				content: [{ type: "text" as const, text }],
-				details: { exitCode: run.exitCode, timedOut: run.timedOut, seconds: run.seconds, fullOutputPath: fullPath },
-				isError: run.aborted || run.timedOut || run.exitCode !== 0,
+		async execute(id: string, params: { command: string; timeout?: number }, abort: any, onUpdate: any, ctx: any) {
+			// Pi's file with the full output. A thrown error has the path only as text, which a command could fake.
+			let piFile: string | undefined;
+			const trackFile = (update: any) => {
+				piFile = update.details?.fullOutputPath ?? piFile;
+				onUpdate?.(update);
 			};
+			let result: any;
+			try {
+				result = await base.execute(id, { ...params, timeout: params.timeout ?? DEFAULT_TIMEOUT_S }, abort, trackFile, ctx);
+			} catch (error) {
+				const failed = error instanceof Error ? parseShellError(error.message) : undefined;
+				if (!failed) throw error;
+				const { text, partial } = piFile ? readOutput(piFile) : { text: failed.output, partial: false };
+				const { content, fullOutputPath } = shape(ctx, text, partial, [failed.status], piFile);
+				return { content, details: { fullOutputPath }, isError: true };
+			}
+			const { output, truncated, exit_code, wall_time_seconds } = result.structuredContent;
+			const notes: string[] = [];
+			if (exit_code !== 0) notes.push(`exit code ${exit_code}`);
+			if (wall_time_seconds >= 30) notes.push(`took ${wall_time_seconds}s`);
+			const { content, fullOutputPath } = shape(ctx, output, truncated, notes, piFile);
+			const structuredContent = { ...result.structuredContent };
+			if (structuredContent.full_output_path) structuredContent.full_output_path = fullOutputPath;
+			// Without Pi's details.truncation: its renderer would look for Pi's footer in the text.
+			return { ...result, content, details: { fullOutputPath }, structuredContent };
 		},
 	};
 }
@@ -334,6 +263,7 @@ function readTool(cwd: string) {
 	const base = createReadToolDefinition(cwd);
 	return {
 		...base,
+		promptGuidelines: [],
 		description:
 			"Read text (up to 2000 lines or 50KB per call; use offset/limit for more) or image (jpg, png, gif, webp, bmp), which is returned with its path.",
 		prepareArguments: (args: unknown) =>
@@ -359,6 +289,7 @@ function editTool(cwd: string) {
 	const base = createEditToolDefinition(cwd);
 	return {
 		...base,
+		promptGuidelines: [],
 		parameters: editSchema,
 		description:
 			"Edit one file by exact text replacement. Each edits[].oldText must match exactly once in the original file (keep it small but unique); edits must not overlap. Put all changes to one file in a single call. The result shows the changed lines.",
@@ -385,6 +316,7 @@ function writeTool(cwd: string) {
 	const base = createWriteToolDefinition(cwd);
 	return {
 		...base,
+		promptGuidelines: [],
 		prepareArguments: (args: unknown) =>
 			requireArgs("write", alias(args, { ...PATH_ALIASES, contents: "content", text: "content", data: "content" }), { path: "string", content: "string" }, ["path", "content"]),
 		async execute(id: string, params: any, abort: any, onUpdate: any, ctx: any) {
@@ -398,12 +330,9 @@ function writeTool(cwd: string) {
 
 export default function oppi(pi: ExtensionAPI) {
 	const cwd = process.cwd();
-	pi.registerTool(bashTool() as any);
+	pi.registerTool(bashTool(cwd) as any);
 	pi.registerTool(readTool(cwd) as any);
 	pi.registerTool(editTool(cwd) as any);
 	pi.registerTool(writeTool(cwd) as any);
-	pi.on("before_agent_start", (event: any, ctx: any) => {
-		const options = event.systemPromptOptions ?? {};
-		return { systemPrompt: systemPrompt((options.cwd ?? ctx?.cwd ?? cwd).replace(/\\/g, "/"), options.contextFiles ?? []) };
-	});
+	pi.on("before_agent_start", (event) => applyPrompt(event.systemPromptOptions));
 }
