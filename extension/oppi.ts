@@ -220,7 +220,8 @@ function startTime(pid: number): number | undefined {
 	}
 }
 
-type Running = { pid: number; started: number; text: string };
+/** `parent` is the nearest listed ancestor. */
+type Running = { pid: number; started: number; seconds: number; command: string; parent?: Running; depth: number };
 
 /**
  * The process tree under the session's shell, without that shell and its subshells. The shell is the child
@@ -239,7 +240,7 @@ function runningProcesses(sessionId: string, command: string): Running[] | undef
 	const uptime = Number(readFileSync("/proc/uptime", "utf8").split(" ")[0]);
 	const found: Running[] = [];
 	const visited = new Set<number>(); // children files are not reliable while processes exit
-	const visit = (pid: number, depth: number, parentCmdline?: string) => {
+	const visit = (pid: number, parent?: Running, parentCmdline?: string) => {
 		if (visited.has(pid)) return;
 		visited.add(pid);
 		const started = startTime(pid);
@@ -253,24 +254,45 @@ function runningProcesses(sessionId: string, command: string): Running[] | undef
 		const args = cmdline.replace(/\0$/, "").split("\0");
 		// The shell can also have replaced itself with its last command, which is then worth showing.
 		const isShell = cmdline === parentCmdline || (pid === shell && args.at(-2) === "-c" && args.at(-1) === command);
+		let self = parent;
 		if (!isShell) {
 			let line = args.map((arg) => (arg === "" || /\s/.test(arg) ? `'${arg.trim().replace(/\s+/g, " ")}'` : arg)).join(" ");
-			if (line.length > PROCESS_CHARS) line = `${line.slice(0, PROCESS_CHARS)}...`;
-			found.push({ pid, started, text: `${"  ".repeat(depth)}${line} (${Math.max(0, Math.round(uptime - started))}s` });
+			// Compilers have the source file at the end, so both ends stay.
+			if (line.length > PROCESS_CHARS) line = `${line.slice(0, PROCESS_CHARS * 0.4)} ... ${line.slice(-PROCESS_CHARS * 0.6)}`;
+			self = { pid, started, seconds: Math.max(0, Math.round(uptime - started)), command: line, parent, depth: parent ? parent.depth + 1 : 0 };
+			found.push(self);
 		}
-		for (const child of childPids(pid)) visit(child, isShell ? depth : depth + 1, cmdline);
+		for (const child of childPids(pid)) visit(child, self, cmdline);
 	};
-	visit(shell, 0);
+	visit(shell);
 	return found;
 }
 
-/** Call after Pi's kill: processes that are still there were not stopped. */
+/**
+ * Call after Pi's kill: processes that are still there were not stopped. If there are too many processes, those
+ * come first, then the ones nearest to the shell, so that a parallel build does not hide the rest. A listed
+ * process always has its parent listed too.
+ */
 async function describeRunning(running: Running[]): Promise<string> {
 	if (running.length === 0) return "No child process was running, only the shell itself (a builtin or a loop)";
 	const isAlive = ({ pid, started }: Running) => startTime(pid) === started;
 	if (running.some(isAlive)) await delay(100); // a killed process can take a moment to go
-	const lines = running.slice(0, MAX_PROCESSES).map((process) => `${process.text}${isAlive(process) ? `, NOT stopped, pid ${process.pid}` : ""})`);
-	if (running.length > MAX_PROCESSES) lines.push(`... ${running.length - MAX_PROCESSES} more`);
+	const alive = new Set(running.filter(isAlive));
+	const first = new Set<Running>(); // survivors and their ancestors
+	for (const survivor of alive) for (let p: Running | undefined = survivor; p && !first.has(p); p = p.parent) first.add(p);
+	const ranked = [...running].sort((a, b) => Number(first.has(b)) - Number(first.has(a)) || a.depth - b.depth);
+	const listed = new Set(ranked.slice(0, MAX_PROCESSES));
+	const lines = running
+		.filter((process) => listed.has(process))
+		.map((process) => {
+			const survived = alive.has(process) ? `, NOT stopped, pid ${process.pid}` : "";
+			return `${"  ".repeat(process.depth)}${process.command} (${process.seconds}s${survived})`;
+		});
+	const rest = ranked.slice(MAX_PROCESSES);
+	if (rest.length > 0) {
+		const survivors = rest.filter((process) => alive.has(process)).length;
+		lines.push(`... ${rest.length} more${survivors > 0 ? `, ${survivors} NOT stopped` : ""}`);
+	}
 	return `Running when the command was stopped, with time since start:\n${lines.join("\n")}`;
 }
 

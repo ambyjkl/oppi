@@ -14,7 +14,7 @@ Leaderboard: unattended runs, often with smaller models. The parts specific to t
 |---|---|---|
 | Prompt | Preamble, tool list, rules, Pi documentation | One short preamble. Project context, skills, appended text and other extensions' sections and guidelines stay. A custom prompt (`SYSTEM.md`, `--system-prompt`, a subagent's) is left alone |
 | `bash` timeout | None by default | 300 s by default |
-| `bash` timeout or abort message | `Command timed out after 300 seconds`, `Command aborted` | Adds the processes that were running, since when, and which ones survived (Linux) |
+| `bash` timeout or abort message | `Command timed out after 300 seconds`, `Command aborted` | Adds up to 20 of the processes that were running, since when, and which ones survived (Linux) |
 | `bash` order | Parallel with other calls in the message | Sequential, so bash + read + bash takes effect in order |
 | Long `bash` output | Last 2,000 lines / 50 KB | 12,000 chars: 1/3 head, 2/3 tail. Full output in `/tmp/<session id>/tool-output/` |
 | Progress bars | Every `\r` frame | Last frame of each line |

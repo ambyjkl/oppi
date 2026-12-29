@@ -123,6 +123,33 @@ test("bash: a timeout reports what was running", { skip: process.platform !== "l
 	assert.match(survivor, /^sleep 30 \(Ns\)\]$/m);
 });
 
+test("bash: a parallel build does not hide the other running processes", { skip: process.platform !== "linux" }, async () => {
+	const ctx = session("build");
+	const script = (name, text) => writeFileSync(join(work, name), `#!/bin/bash\n${text}\n`, { mode: 0o755 });
+	const run = async (command) => {
+		const { text } = await bash(command, ctx, { timeout: 1.5 });
+		for (const [, pid] of text.matchAll(/NOT stopped, pid (\d+)/g)) process.kill(Number(pid));
+		return text.replace(/\(\ds/g, "(Ns").replace(/pid \d+/g, "pid N").split("\n").slice(3);
+	};
+	const flags = Array.from({ length: 1000 }, (_, i) => `-I../../third_party/include${i}`).join(" ");
+	script("clang++", "sleep 50; true");
+	script("ninja", `for i in $(seq 40); do ./clang++ -MMD ${flags} -c ../../base/file$i.cc -o obj/base/file$i.o & done; wait`);
+	const build = await run("./ninja -C out chrome & sleep 0.3; setsid sleep 51 > /dev/null 2>&1");
+	assert.equal(build.length, 21);
+	assert.equal(build[0], "/bin/bash ./ninja -C out chrome (Ns)");
+	for (const line of build.slice(1, 19)) assert.match(line, /^  \/bin\/bash \.\/clang\+\+ -MMD -I.* \.\.\. .* -c \.\.\/\.\.\/base\/file(\d+)\.cc -o obj\/base\/file\1\.o \(Ns\)$/);
+	assert.ok(build[1].length < 220);
+	assert.deepEqual(build.slice(19), ["sleep 51 (Ns, NOT stopped, pid N)", "... 62 more]"]);
+
+	// survivors deep in the tree come with their parents, and those that do not fit are counted
+	script("inner", "for i in $(seq 25); do setsid sleep 4 > /dev/null 2>&1 & done; wait");
+	script("outer", "./inner; true");
+	const deep = await run("for i in $(seq 22); do sleep 52 & done; ./outer; true");
+	assert.deepEqual(deep.slice(0, 2), ["/bin/bash ./outer (Ns)", "  /bin/bash ./inner (Ns)"]);
+	assert.deepEqual(new Set(deep.slice(2, 20)), new Set(["    sleep 4 (Ns, NOT stopped, pid N)"]));
+	assert.deepEqual(deep.slice(20), ["... 29 more, 7 NOT stopped]"]);
+});
+
 test("bash: an abort reports what was running", { skip: process.platform !== "linux" }, async () => {
 	const abortAfter = async (ms, command, name, timeout) => {
 		const controller = new AbortController();
