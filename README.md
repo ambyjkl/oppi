@@ -20,7 +20,7 @@ Leaderboard: unattended runs, often with smaller models. The parts specific to t
 | Progress bars | Every `\r` frame | Last frame of each line |
 | `read` of an image | `Read image file [image/png]` | `Image chart.png [image/png]` |
 | `edit` result | `Successfully replaced 2 block(s)` | `Edited f.ts (2 replacements), now at lines 12-18, 40-41.` |
-| Failed `edit` | Names the first edit not found | Names every one, with the closest lines in the file |
+| Failed `edit` | Names the first edit that is not found or matches more than once | Names every one, with the closest lines in the file or the lines of the matches |
 | `write` result | `Successfully wrote to f` | Adds line and byte counts |
 | Arguments | Exact names | Common aliases too (`file_path`, `cmd`, `old_string`, ...); a missing argument lists every parameter |
 

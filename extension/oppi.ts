@@ -11,7 +11,8 @@
  *          take effect in order (https://github.com/earendil-works/pi/issues/11950).
  *   read   Pi's read, but an image result names its file.
  *   edit   Pi's multi-edit, but the result says at which lines the new text is now, and a failed call
- *          names every edit that was not found, with the closest lines in the file.
+ *          names every edit that was not found, with the closest lines in the file, and every edit that
+ *          matches more than once, with the lines where it does.
  *   write  Pi's write, but the result says what was written.
  *   all    common argument aliases (file_path, cmd, old_string, ...) are accepted; a missing argument is
  *          reported with every parameter the tool takes.
@@ -41,6 +42,7 @@ const MAX_OUTPUT_CHARS = num("OPPI_MAX_OUTPUT_CHARS", 12_000);
 /** Larger output files are not loaded whole: only this much, half from each end. */
 const MAX_READ_BYTES = 1024 * 1024;
 const HINT_LINES = 12;
+const MAX_MATCH_LINES = 10;
 const MAX_PROCESSES = 20;
 const PROCESS_CHARS = 200;
 const KILL_MARGIN_S = 0.1;
@@ -439,13 +441,22 @@ export function closestLines(content: string, oldText: string): string | undefin
 	return `${onlySpacing ? "Same text with different whitespace" : "Closest text"} at line ${from + 1}${tabs}:\n${shown.replace(/\t/g, "→")}`;
 }
 
-/** Pi's error names only the first edit it could not find; this covers all of them. */
-function explainMissingEdits(message: string, content: string, edits: { oldText: string }[]): string {
+/** Pi's error names only the first edit that is not found or matches more than once; this covers all of them. */
+function explainBadEdits(message: string, content: string, edits: { oldText: string }[]): string {
 	const file = lf(content);
 	const looseFile = loosen(file);
-	const notes = edits.flatMap(({ oldText }, i) =>
-		looseFile.includes(loosen(lf(oldText))) ? [] : [`edits[${i}] not found. ${closestLines(file, lf(oldText)) ?? "Nothing similar in the file."}`],
-	);
+	const notes = edits.flatMap(({ oldText }, i) => {
+		const wanted = loosen(lf(oldText));
+		if (wanted === "") return [`edits[${i}] is only whitespace, which matches everywhere.`];
+		const before = looseFile.split(wanted).slice(0, -1); // the text before each match; Pi counts the same way
+		if (before.length === 0) return [`edits[${i}] not found. ${closestLines(file, lf(oldText)) ?? "Nothing similar in the file."}`];
+		if (before.length === 1) return [];
+		let line = 1;
+		const starts = before.map((text, j) => (line += countNewlines(text) + (j > 0 ? countNewlines(wanted) : 0)));
+		const lines = [...new Set(starts)].map(String);
+		const more = lines.length > MAX_MATCH_LINES ? ` and ${lines.length - MAX_MATCH_LINES} more` : "";
+		return [`edits[${i}] matches ${before.length} times, at ${nameLines(lines.slice(0, MAX_MATCH_LINES))}${more}.`];
+	});
 	return [`${message} No edit was applied.`, ...notes].join("\n");
 }
 
@@ -515,8 +526,8 @@ function editTool(cwd: string) {
 			try {
 				result = await createEditToolDefinition(cwd, { operations }).execute(id, params, abort, onUpdate, ctx);
 			} catch (error) {
-				if (original === undefined || !(error instanceof Error) || !error.message.startsWith("Could not find ")) throw error;
-				throw new Error(explainMissingEdits(error.message, original, params.edits));
+				if (original === undefined || !(error instanceof Error) || !/^(Could not find|Found \d+ occurrences of) /.test(error.message)) throw error;
+				throw new Error(explainBadEdits(error.message, original, params.edits));
 			}
 			const n = params.edits.length;
 			const text = `Edited ${params.path} (${n} replacement${n === 1 ? "" : "s"}), ${describeEdits(original!, params.edits)}.`;

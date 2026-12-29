@@ -213,7 +213,7 @@ test("edit: the result says where the new text is now", async () => {
 	assert.equal(await edit("\uFEFFone  \nsay “hi”  \nx\ny\n", '\uFEFFone  \nsay "ho"\nthere\nx\nY\n', ['say "hi"\n', 'say "ho"\nthere\n'], ["y\n", "Y\n"]), "now at lines 2-3, 5.");
 });
 
-test("edit: a failed call shows the closest lines for every edit not found", async () => {
+test("edit: a failed call explains every edit that is not found or matches more than once", async () => {
 	const ctx = session("hints");
 	const fail = async (content, ...edits) => {
 		writeFileSync(join(work, "h.txt"), content);
@@ -234,9 +234,24 @@ test("edit: a failed call shows the closest lines for every edit not found", asy
 	// the difference is far into a long block
 	const block = Array.from({ length: 40 }, (_, i) => `line ${i + 1}`);
 	assert.match(await fail(block.join("\n"), block.join("\n").replace("line 30", "line XX")), /Closest text at line 29:\n29\| line 29\n30\| line 30\n/);
+	// more than one match, counted like Pi: without overlap, ignoring quotes and trailing spaces
+	const unique = "Please provide more context to make it unique. No edit was applied.";
+	assert.equal(await fail("a\nb\na\n", "a"), `Found 2 occurrences of the text in h.txt. The text must be unique. ${unique}\nedits[0] matches 2 times, at lines 1, 3.`);
+	assert.match(await fail("x\r\nx\r\nx\r\n“q”  \r\ny\r\nx\r\nx\r\n\"q\"\r\ny\r\n", '"q"\ny', "x\nx\n"), /^Found 2 [^\n]*\nedits\[0\] matches 2 times, at lines 4, 8\.\nedits\[1\] matches 2 times, at lines 1, 6\.$/);
+	assert.match(await fail("b\na a a\n", "a"), /^Found 3 [^\n]*\nedits\[0\] matches 3 times, at line 2\.$/);
+	assert.match(await fail("a\n".repeat(14), "a"), /\nedits\[0\] matches 14 times, at lines 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 and 4 more\.$/);
+	// both kinds, whichever Pi stops at
+	const notes = ["edits[0] not found. Closest text at line 2:\n2| const b = 1;\n3| a", "edits[2] matches 2 times, at lines 1, 3."];
+	const mixed = ["const b = 2;", "b = 1", "a"];
+	assert.equal(await fail("a\nconst b = 1;\na\n", ...mixed), [`Could not find edits[0] in h.txt. The oldText must match exactly including all whitespace and newlines. No edit was applied.`, ...notes].join("\n"));
+	const reversed = await fail("a\nconst b = 1;\na\n", ...mixed.toReversed());
+	assert.match(reversed, /^Found 2 occurrences of edits\[0\][^\n]*\nedits\[0\] matches 2 times, at lines 1, 3\.\nedits\[2\] not found\. Closest text at line 2:/);
+	assert.match(await fail("a b\nc d\n", " "), /\nedits\[0\] is only whitespace, which matches everywhere\.$/);
 	// quotes Pi would have matched are not reported; other errors are Pi's
 	assert.ok(!(await fail("say “hi”\nfoo\n", 'say "hi"', "nope")).includes("edits[0] not found"));
-	assert.match(await fail("a\na\n", "a"), /^Found 2 occurrences[^\n]*$/);
+	assert.match(await fail("a\nb\n", "a\nb", "b"), /^edits\[0\] and edits\[1\] overlap in [^\n]*$/);
+	assert.match(await fail("new\n", "new"), /^No changes made to [^\n]*$/);
+	assert.match(await fail("a\na\n", "a", ""), /^edits\[1\]\.oldText must not be empty in [^\n]*$/);
 	assert.match(await tools.edit.execute("id", { path: "none", edits: [{ oldText: "a", newText: "b" }] }, undefined, undefined, ctx).catch((e) => e.message), /ENOENT/);
 });
 
