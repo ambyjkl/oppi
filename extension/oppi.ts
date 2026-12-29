@@ -6,8 +6,8 @@
  *          model, cwd) stays, and a custom prompt (SYSTEM.md, --system-prompt, a subagent's) is left alone.
  *   bash   Pi's bash, plus a default timeout and shorter results: long output keeps 1/3 head + 2/3 tail, cut
  *          on line boundaries, with the full output saved in /tmp/<session id>/tool-output; progress bars
- *          that use carriage returns are collapsed. A timeout reports the processes that were running
- *          (Linux). Runs sequentially, so tool calls in the same message
+ *          that use carriage returns are collapsed. A timeout or abort reports the processes that were
+ *          running (Linux). Runs sequentially, so tool calls in the same message
  *          take effect in order (https://github.com/earendil-works/pi/issues/11950).
  *   read   Pi's read, but an image result names its file.
  *   edit   Pi's multi-edit, but the result shows the changed lines (no bare "success"), and a failed call
@@ -263,14 +263,14 @@ function runningProcesses(sessionId: string, command: string): Running[] | undef
 	return found;
 }
 
-/** Call after the timeout: processes that are still there were not stopped. */
+/** Call after Pi's kill: processes that are still there were not stopped. */
 async function describeRunning(running: Running[]): Promise<string> {
 	if (running.length === 0) return "No child process was running, only the shell itself (a builtin or a loop)";
 	const isAlive = ({ pid, started }: Running) => startTime(pid) === started;
 	if (running.some(isAlive)) await delay(100); // a killed process can take a moment to go
 	const lines = running.slice(0, MAX_PROCESSES).map((process) => `${process.text}${isAlive(process) ? `, NOT stopped, pid ${process.pid}` : ""})`);
 	if (running.length > MAX_PROCESSES) lines.push(`... ${running.length - MAX_PROCESSES} more`);
-	return `Running at the timeout, with time since start:\n${lines.join("\n")}`;
+	return `Running when the command was stopped, with time since start:\n${lines.join("\n")}`;
 }
 
 /** Pi throws on timeout and abort, with the output and the reason in the message. Undefined: some other failure. */
@@ -327,10 +327,14 @@ function bashTool(cwd: string) {
 			const timeout = params.timeout ?? DEFAULT_TIMEOUT_S;
 			// Pi kills the processes when its timer fires, so it gets a little longer than this one.
 			const piTimeout = timeout > 0 ? timeout + KILL_MARGIN_S : timeout;
+			// Only the first list counts: after a timeout and an abort in quick succession, a second one could be empty.
 			let running: Running[] | undefined;
-			const timer = setTimeout(() => {
-				running = runningProcesses(ctx.sessionManager.getSessionId(), params.command);
-			}, Math.min(timeout * 1000, 2 ** 31 - 1));
+			const listRunning = () => {
+				running ??= runningProcesses(ctx.sessionManager.getSessionId(), params.command);
+			};
+			const timer = setTimeout(listRunning, Math.min(timeout * 1000, 2 ** 31 - 1));
+			// Listeners run in the order they were added. Pi adds the one that kills the processes later, in base.execute.
+			abort?.addEventListener("abort", listRunning, { once: true });
 			let result: any;
 			try {
 				result = await base.execute(id, { ...params, timeout: piTimeout }, abort, trackFile, ctx);
@@ -338,12 +342,13 @@ function bashTool(cwd: string) {
 				const failed = error instanceof Error ? parseShellError(error.message) : undefined;
 				if (!failed) throw error;
 				const notes = [failed.status.replace(/^(Command timed out after )\S+/, `$1${timeout}`)];
-				if (running && failed.status.startsWith("Command timed out")) notes.push(await describeRunning(running));
+				if (running) notes.push(await describeRunning(running));
 				const { text, partial } = piFile ? readOutput(piFile) : { text: failed.output, partial: false };
 				const { content, fullOutputPath } = shape(ctx, text, partial, notes, piFile);
 				return { content, details: { fullOutputPath }, isError: true };
 			} finally {
 				clearTimeout(timer);
+				abort?.removeEventListener("abort", listRunning);
 			}
 			const { output, truncated, exit_code, wall_time_seconds } = result.structuredContent;
 			const notes: string[] = [];

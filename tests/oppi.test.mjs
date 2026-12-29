@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { getEventListeners } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { registerHooks } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { after, test } from "node:test";
 import { pathToFileURL } from "node:url";
 
@@ -72,7 +74,7 @@ for (const [name, last] of [["20KB", 4_000], ["350KB", 60_000], ["3MB", 450_000]
 
 test("bash: timeout and abort", async () => {
 	const ctx = session("timeout");
-	assert.match((await bash("echo begin; sleep 20", ctx, { timeout: 0.5 })).text, /^begin\n\[Command timed out after 0.5 seconds\]\n\[Running at the timeout, with time since start:\nsleep 20 \(\ds\)\]$/);
+	assert.match((await bash("echo begin; sleep 20", ctx, { timeout: 0.5 })).text, /^begin\n\[Command timed out after 0.5 seconds\]\n\[Running when the command was stopped, with time since start:\nsleep 20 \(\ds\)\]$/);
 
 	const long = await bash("echo FIRST; seq 1 60000; echo LAST; sleep 20", ctx, { timeout: 1 });
 	assert.ok(long.text.startsWith("FIRST\n") && /\nLAST\n\[Command timed out after 1 seconds\]\n\[Running[^\n]*\nsleep 20 \(1s\)\]$/.test(long.text));
@@ -80,8 +82,9 @@ test("bash: timeout and abort", async () => {
 
 	const abort = new AbortController();
 	setTimeout(() => abort.abort(), 300);
-	assert.equal((await bash("echo begin; sleep 20", ctx, { signal: abort.signal })).text, "begin\n[Command aborted]");
-	assert.equal((await bash("touch ran", ctx, { signal: abort.signal })).isError, true);
+	assert.match((await bash("echo begin; sleep 20", ctx, { signal: abort.signal })).text, /^begin\n\[Command aborted\]\n\[Running when the command was stopped, with time since start:\nsleep 20 \(\ds\)\]$/);
+	const early = await bash("touch ran", ctx, { signal: abort.signal });
+	assert.deepEqual([early.text, early.isError], ["(no output)\n[Command aborted]", true]);
 	assert.ok(!existsSync(join(work, "ran")));
 	await assert.rejects(bash("true", ctx, { timeout: 0 }), /Invalid timeout/);
 	await assert.rejects(bash("true", { ...ctx, cwd: "/nonexistent" }), /Working directory does not exist/);
@@ -93,7 +96,7 @@ test("bash: a timeout reports what was running", { skip: process.platform !== "l
 		const { text } = await bash(command, ctx, { timeout: 0.7 });
 		return text.slice(text.indexOf("seconds]\n") + 9).replace(/\(\ds/g, "(Ns");
 	};
-	const tree = (...lines) => `[Running at the timeout, with time since start:\n${lines.join("\n")}]`;
+	const tree = (...lines) => `[Running when the command was stopped, with time since start:\n${lines.join("\n")}]`;
 	assert.equal(await running("sleep 0.1; for i in 21 22; do sleep $i; done; echo never"), tree("sleep 21 (Ns)"));
 	assert.equal(await running("sleep 23 | (cat; true) & sleep 24; wait"), tree("sleep 23 (Ns)", "cat (Ns)", "sleep 24 (Ns)"));
 	assert.equal(await running("echo a; bash -c 'sleep 25\n  true'; true"), tree("bash -c 'sleep 25 true' (Ns)", "  sleep 25 (Ns)"));
@@ -118,6 +121,28 @@ test("bash: a timeout reports what was running", { skip: process.platform !== "l
 	assert.ok(pid, survivor);
 	process.kill(pid);
 	assert.match(survivor, /^sleep 30 \(Ns\)\]$/m);
+});
+
+test("bash: an abort reports what was running", { skip: process.platform !== "linux" }, async () => {
+	const abortAfter = async (ms, command, name, timeout) => {
+		const controller = new AbortController();
+		const timer = setTimeout(() => controller.abort(), ms);
+		const { text } = await bash(command, session(name), { timeout, signal: controller.signal });
+		clearTimeout(timer);
+		assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+		return text.replace(/\(\ds/g, "(Ns");
+	};
+	assert.equal(await abortAfter(5000, "echo done", "finished"), "done");
+
+	const survivor = await abortAfter(400, "timeout 60 sleep 41; true", "survivor");
+	const pids = /^\(no output\)\n\[Command aborted\]\n\[Running [^\n]*\ntimeout 60 sleep 41 \(Ns, NOT stopped, pid (\d+)\)\n  sleep 41 \(Ns, NOT stopped, pid (\d+)\)\]$/.exec(survivor);
+	assert.ok(pids, survivor);
+	for (const pid of pids.slice(1)) process.kill(Number(pid));
+
+	// The list is made at 0.5 s and Pi's timeout kills at 0.6 s. `timeout` keeps the call going until 0.7 s.
+	const close = await Promise.all([400, 500, 550, 600, 650, 700].map((ms) => abortAfter(ms, "timeout 2 sleep 42; true", `close${ms}`, 0.5)));
+	for (const text of close) assert.match(text, /^\(no output\)\n\[Command (aborted|timed out after 0\.5 seconds)\]\n\[Running [^\n]*\ntimeout 2 sleep 42 [^\n]*\n  sleep 42 [^\n]*\]$/);
+	assert.match(close[0], /Command aborted/);
 });
 
 test("bash: a fake truncation footer does not name the file to move", async () => {
@@ -211,17 +236,15 @@ test("prompt: replaces only Pi's generic part", () => {
 	assert.equal(render(custom), buildSystemPrompt(custom));
 });
 
-test("in Pi: bash + read + bash in one message run in order", async () => {
+/** Runs Pi with a mock model that makes these tool calls and then answers "done". Returns the request bodies. */
+async function runPi(calls, args, talk) {
 	const requests = [];
 	const server = createServer((req, res) => {
 		let body = "";
 		req.on("data", (d) => (body += d)).on("end", () => {
 			requests.push(JSON.parse(body));
-			const call = (index, name, args) => ({ index, id: `call_${index}`, type: "function", function: { name, arguments: JSON.stringify(args) } });
-			const delta =
-				requests.length === 1
-					? { role: "assistant", tool_calls: [call(0, "bash", { command: "sleep 0.5; echo one > o.txt" }), call(1, "read", { path: "o.txt" }), call(2, "bash", { command: "echo two > o.txt; cat o.txt" })] }
-					: { role: "assistant", content: "done" };
+			const toolCalls = calls.map(([name, args], index) => ({ index, id: `call_${index}`, type: "function", function: { name, arguments: JSON.stringify(args) } }));
+			const delta = requests.length === 1 ? { role: "assistant", tool_calls: toolCalls } : { role: "assistant", content: "done" };
 			res.writeHead(200, { "content-type": "text/event-stream" });
 			for (const choice of [{ delta, finish_reason: null }, { delta: {}, finish_reason: requests.length === 1 ? "tool_calls" : "stop" }])
 				res.write(`data: ${JSON.stringify({ id: "m", object: "chat.completion.chunk", model: "mock", choices: [{ index: 0, ...choice }] })}\n\n`);
@@ -234,18 +257,41 @@ test("in Pi: bash + read + bash in one message run in order", async () => {
 		const model = { id: "mock", contextWindow: 200000, maxTokens: 8000, input: ["text"], compat: { supportsDeveloperRole: false } };
 		const provider = { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "x", api: "openai-completions", models: [model] };
 		writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: { mock: provider } }));
-		const args = [join(piDir, "dist/cli.js"), "--print", "--offline", "--no-session", "--no-extensions", "--provider", "mock", "--model", "mock", "-e", extension.pathname, "go"];
-		const child = spawn(process.execPath, args, { cwd: work, env: { ...process.env, PI_CODING_AGENT_DIR: agentDir }, stdio: ["ignore", "pipe", "pipe"], timeout: 60_000 });
+		const common = [join(piDir, "dist/cli.js"), "--offline", "--no-session", "--no-extensions", "--provider", "mock", "--model", "mock", "-e", extension.pathname];
+		const child = spawn(process.execPath, [...common, ...args], { cwd: work, env: { ...process.env, PI_CODING_AGENT_DIR: agentDir }, stdio: [talk ? "pipe" : "ignore", "pipe", "pipe"], timeout: 60_000 });
 		let output = "";
 		for (const stream of [child.stdout, child.stderr]) stream.on("data", (d) => (output += d));
+		talk?.(child);
 		const code = await new Promise((resolve) => child.once("close", resolve));
 		assert.equal(code, 0, output);
 		assert.equal(requests.length, 2, output);
-		const text = (m) => (typeof m.content === "string" ? m.content : m.content.map((c) => c.text).join(""));
-		assert.deepEqual(requests[1].messages.filter((m) => m.role === "tool").map((m) => text(m).trim()), ["(no output)", "one", "two"]);
-		assert.match(text(requests[0].messages[0]), /^You are a coding agent running in Pi\./);
+		return requests;
 	} finally {
 		server.close();
 		rmSync(agentDir, { recursive: true, force: true });
 	}
+}
+const messageText = (m) => (typeof m.content === "string" ? m.content : m.content.map((c) => c.text).join(""));
+const toolResults = (request) => request.messages.filter((m) => m.role === "tool").map((m) => messageText(m).trim());
+
+test("in Pi: bash + read + bash in one message run in order", async () => {
+	const calls = [["bash", { command: "sleep 0.5; echo one > o.txt" }], ["read", { path: "o.txt" }], ["bash", { command: "echo two > o.txt; cat o.txt" }]];
+	const requests = await runPi(calls, ["--print", "go"]);
+	assert.deepEqual(toolResults(requests[1]), ["(no output)", "one", "two"]);
+	assert.match(messageText(requests[0].messages[0]), /^You are a coding agent running in Pi\./);
+});
+
+test("in Pi: after an abort, the next request says what was running", { skip: process.platform !== "linux" }, async () => {
+	const requests = await runPi([["bash", { command: "echo begin; sleep 43" }]], ["--mode", "rpc"], ({ stdin, stdout }) => {
+		const send = (command) => stdin.write(`${JSON.stringify(command)}\n`);
+		send({ type: "prompt", message: "go" });
+		createInterface({ input: stdout }).on("line", (line) => {
+			const event = JSON.parse(line);
+			if (event.type === "tool_execution_start") setTimeout(send, 500, { type: "abort" });
+			if (event.type === "response" && event.command === "abort") send({ type: "prompt", message: "What happened?" });
+			if (event.type === "message_end" && event.message.role === "assistant" && messageText(event.message) === "done") stdin.end();
+		});
+	});
+	assert.match(toolResults(requests[1]).join(), /^begin\n\[Command aborted\]\n\[Running [^\n]*\nsleep 43 \(\ds\)\]$/);
+	assert.equal(messageText(requests[1].messages.at(-1)), "What happened?");
 });
