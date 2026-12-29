@@ -125,6 +125,33 @@ test("edit, write and aliases", async () => {
 	assert.throws(() => tools.bash.prepareArguments({}), /missing required argument "command"/);
 });
 
+test("edit: a failed call shows the closest lines for every edit not found", async () => {
+	const ctx = session("hints");
+	const fail = async (content, ...edits) => {
+		writeFileSync(join(work, "h.txt"), content);
+		const error = await tools.edit.execute("id", { path: "h.txt", edits: edits.map((oldText) => ({ oldText, newText: "new" })) }, undefined, undefined, ctx).then(() => assert.fail("applied"), (e) => e);
+		assert.equal(readFileSync(join(work, "h.txt"), "utf8"), content);
+		return error.message;
+	};
+	const several = await fail("def f(x):\n\tif x:\n\t\treturn 1\n\treturn 2\n", "if x:\n    return 1", "return 2", "zzz qqq");
+	assert.match(several, /^Could not find edits\[0\]/);
+	assert.match(several, /edits\[0\] not found\. Same text with different whitespace at line 2 \(→ is a tab\):\n2\| →if x:\n3\| →→return 1/);
+	assert.ok(!several.includes("edits[1]"));
+	assert.match(several, /edits\[2\] not found\. Nothing similar in the file\.$/);
+
+	// the first line is stale, but a later one matches
+	assert.match(await fail("a();\nconst total = 1;\nreturn total;\n", "const sum = 1;\nreturn total;"), /Closest text at line 2:\n2\| const total = 1;\n3\| return total;/);
+	// no line matches
+	assert.match(await fail("x\nconst total = add(a, b, c);\ny\n", "const total = add(a, b);"), /Closest text at line 2:\n2\| const total = add\(a, b, c\);/);
+	// the difference is far into a long block
+	const block = Array.from({ length: 40 }, (_, i) => `line ${i + 1}`);
+	assert.match(await fail(block.join("\n"), block.join("\n").replace("line 30", "line XX")), /Closest text at line 29:\n29\| line 29\n30\| line 30\n/);
+	// quotes Pi would have matched are not reported; other errors are Pi's
+	assert.ok(!(await fail("say “hi”\nfoo\n", 'say "hi"', "nope")).includes("edits[0] not found"));
+	assert.match(await fail("a\na\n", "a"), /^Found 2 occurrences[^\n]*$/);
+	assert.match(await tools.edit.execute("id", { path: "none", edits: [{ oldText: "a", newText: "b" }] }, undefined, undefined, ctx).catch((e) => e.message), /ENOENT/);
+});
+
 test("prompt: replaces only Pi's generic part", () => {
 	const input = {
 		cwd: "/x",

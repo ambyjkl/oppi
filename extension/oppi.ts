@@ -9,7 +9,8 @@
  *          that use carriage returns are collapsed. Runs sequentially, so tool calls in the same message
  *          take effect in order (https://github.com/earendil-works/pi/issues/11950).
  *   read   Pi's read, but an image result names its file.
- *   edit   Pi's multi-edit, but the result shows the changed lines (no bare "success").
+ *   edit   Pi's multi-edit, but the result shows the changed lines (no bare "success"), and a failed call
+ *          names every edit that was not found, with the closest lines in the file.
  *   write  Pi's write, but the result says what was written.
  *   all    common argument aliases (file_path, cmd, old_string, ...) are accepted; a missing argument is
  *          reported with every parameter the tool takes.
@@ -17,7 +18,8 @@
  * Settings (environment): OPPI_BASH_TIMEOUT (seconds, default 300), OPPI_MAX_OUTPUT_CHARS (default 12000).
  */
 import { randomBytes } from "node:crypto";
-import { closeSync, copyFileSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, copyFileSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { access, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
 	createBashToolDefinition,
@@ -37,6 +39,7 @@ const MAX_OUTPUT_CHARS = num("OPPI_MAX_OUTPUT_CHARS", 12_000);
 /** Larger output files are not loaded whole: only this much, half from each end. */
 const MAX_READ_BYTES = 1024 * 1024;
 const EDIT_SNIPPET_CHARS = 3_000;
+const HINT_LINES = 12;
 
 // ---------------------------------------------------------------------------------------------
 // System prompt
@@ -280,6 +283,67 @@ function readTool(cwd: string) {
 	};
 }
 
+/** The differences Pi's edit ignores when it looks for oldText. */
+const loosen = (text: string) =>
+	text
+		.normalize("NFKC")
+		.replace(/[^\S\n]+$/gm, "")
+		.replace(/[\u2018\u2019\u201A\u201B]/g, "'")
+		.replace(/[\u201C\u201D\u201E\u201F]/g, '"')
+		.replace(/[\u2010-\u2015\u2212]/g, "-")
+		.replace(/[\u00A0\u2002-\u200A\u202F\u205F\u3000]/g, " ");
+
+/** Where the file has something close to `oldText`: numbered lines, from just before the first difference. */
+export function closestLines(content: string, oldText: string): string | undefined {
+	const key = (line: string) => loosen(line).trim().replace(/\s+/g, " ");
+	const file = content.replace(/\n$/, "").split("\n");
+	const want = oldText.replace(/\n$/, "").split("\n");
+	const fileKeys = file.map(key);
+	const wantKeys = want.map(key);
+
+	// Every line the two have in common votes for a position of the block; lines like "}" do not.
+	const linesByKey = new Map<string, number[]>();
+	wantKeys.forEach((k, j) => k.length >= 3 && linesByKey.set(k, [...(linesByKey.get(k) ?? []), j]));
+	const votes = new Map<number, number>();
+	fileKeys.forEach((k, i) => linesByKey.get(k)?.forEach((j) => votes.set(i - j, (votes.get(i - j) ?? 0) + 1)));
+	let start: number | undefined;
+	for (const [at, count] of votes) if (start === undefined || count > votes.get(start)!) start = at;
+
+	if (start === undefined) {
+		// No line in common: the line that shares the most words with the longest line of oldText
+		const words = (k: string) => new Set(k.match(/\w+/g) ?? []);
+		const longest = wantKeys.reduce((best, k, j) => (k.length > wantKeys[best].length ? j : best), 0);
+		const wanted = words(wantKeys[longest]);
+		let bestScore = 0.5;
+		fileKeys.forEach((k, i) => {
+			const have = words(k);
+			const score = (2 * [...wanted].filter((word) => have.has(word)).length) / (wanted.size + have.size);
+			if (score > bestScore) [start, bestScore] = [i - longest, score];
+		});
+		if (start === undefined) return undefined;
+	}
+
+	const at = start;
+	const onlySpacing = wantKeys.every((k, j) => fileKeys[at + j] === k);
+	const firstDifference = Math.max(0, want.findIndex((line, j) => file[at + j] === undefined || loosen(file[at + j]) !== loosen(line)));
+	const from = Math.max(0, Math.min(at + Math.max(0, firstDifference - 1), file.length - 1));
+	const to = Math.min(file.length, Math.max(from + 3, at + want.length), from + HINT_LINES);
+	const shown = file.slice(from, to).map((line, i) => `${String(from + i + 1).padStart(String(to).length)}| ${line}`).join("\n");
+	const tabs = shown.includes("\t") ? " (→ is a tab)" : "";
+	return `${onlySpacing ? "Same text with different whitespace" : "Closest text"} at line ${from + 1}${tabs}:\n${shown.replace(/\t/g, "→")}`;
+}
+
+/** Pi's error names only the first edit it could not find; this covers all of them. */
+function explainMissingEdits(message: string, content: string, edits: { oldText: string }[]): string {
+	const lf = (text: string) => text.replace(/\r\n?/g, "\n");
+	const file = lf(content);
+	const looseFile = loosen(file);
+	const notes = edits.flatMap(({ oldText }, i) =>
+		looseFile.includes(loosen(lf(oldText))) ? [] : [`edits[${i}] not found. ${closestLines(file, lf(oldText)) ?? "Nothing similar in the file."}`],
+	);
+	return [`${message} No edit was applied.`, ...notes].join("\n");
+}
+
 const editSchema = Type.Object({
 	path: Type.String(),
 	edits: Type.Array(Type.Object({ oldText: Type.String(), newText: Type.String() })),
@@ -302,7 +366,23 @@ function editTool(cwd: string) {
 			return requireArgs("edit", prepared, { path: "string", edits: "list of {oldText, newText}" }, ["path", "edits"]);
 		},
 		async execute(id: string, params: any, abort: any, onUpdate: any, ctx: any) {
-			const result: any = await base.execute(id, params, abort, onUpdate, ctx);
+			let original: string | undefined;
+			const operations = {
+				access: (path: string) => access(path, constants.R_OK | constants.W_OK),
+				readFile: async (path: string) => {
+					const buffer = await readFile(path);
+					original = buffer.toString("utf8");
+					return buffer;
+				},
+				writeFile: (path: string, content: string) => writeFile(path, content, "utf8"),
+			};
+			let result: any;
+			try {
+				result = await createEditToolDefinition(cwd, { operations }).execute(id, params, abort, onUpdate, ctx);
+			} catch (error) {
+				if (original === undefined || !(error instanceof Error) || !error.message.startsWith("Could not find ")) throw error;
+				throw new Error(explainMissingEdits(error.message, original, params.edits));
+			}
 			const diff: string = result.details?.diff ?? "";
 			let snippet = diff.length > EDIT_SNIPPET_CHARS ? `${diff.slice(0, EDIT_SNIPPET_CHARS)}\n[... diff cut; read the file to see the rest]` : diff;
 			snippet = snippet ? `\n${snippet}` : "";
