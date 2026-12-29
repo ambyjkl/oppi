@@ -179,9 +179,38 @@ test("edit, write and aliases", async () => {
 	const ctx = session("files");
 	const run = async (name, args) => (await tools[name].execute("id", tools[name].prepareArguments(args), undefined, undefined, ctx)).content[0].text;
 	assert.equal(await run("write", { file_path: "f.txt", content: "a\nb\n" }), "Wrote f.txt (2 lines, 4 bytes).");
-	assert.match(await run("edit", { file_path: "f.txt", old_string: "b", new_string: "c" }), /-2 b\n\+2 c/);
+	assert.equal(await run("edit", { file_path: "f.txt", old_string: "b", new_string: "c" }), "Edited f.txt (1 replacement), now at line 2.");
 	assert.equal(readFileSync(join(work, "f.txt"), "utf8"), "a\nc\n");
 	assert.throws(() => tools.bash.prepareArguments({}), /missing required argument "command"/);
+});
+
+test("edit: the result says where the new text is now", async () => {
+	const ctx = session("edit");
+	const path = join(work, "e.txt");
+	const edit = async (content, expected, ...edits) => {
+		writeFileSync(path, content);
+		const { content: [{ text }], details } = await tools.edit.execute("id", { path: "e.txt", edits: edits.map(([oldText, newText]) => ({ oldText, newText })) }, undefined, undefined, ctx);
+		assert.equal(readFileSync(path, "utf8"), expected);
+		assert.ok(details.diff && details.patch && details.firstChangedLine);
+		return text.replace(/^Edited e\.txt \(\d replacements?\), /, "");
+	};
+	const file = "a\nb\nc\nd\ne\nf\n";
+	// earlier edits shift later ones, whatever their order in the call
+	assert.equal(await edit(file, "a\nb\nd\nE1\nE2\nE3\nF\n", ["f", "F"], ["e\n", "E1\nE2\nE3\n"], ["c\n", ""]), "now at lines 4-6, 7; text deleted at line 3.");
+	assert.equal(await edit(file, "a\nB1\nB2\nc\nd\nE\nf\n", ["b", "B1\nB2"], ["e", "E"]), "now at lines 2-3, 6.");
+	assert.equal(await edit(file.replaceAll("\n", "\r\n"), "a\r\nB1\r\nB2\r\nd\r\nE\r\nf\r\n", ["b\r\nc", "B1\r\nB2"], ["e\n", "E\n"]), "now at lines 2-3, 5.");
+	assert.equal(await edit("a b c\nd\n", "A\nb C\nD\n", ["a ", "A\n"], ["c", "C"], ["d", "D"]), "now at lines 1, 2, 3.");
+	assert.equal(await edit("a b c\n", "A b C\n", ["a", "A"], ["c", "C"]), "now at line 1.");
+	// only deletions: whole lines, part of a line, the end of the file
+	assert.equal(await edit(file, "a\nd\ne\nf\n", ["b\nc\n", ""]), "text deleted at line 2.");
+	assert.equal(await edit("a b\nc\nd\n", "a\nc\n", [" b", ""], ["d\n", ""]), "text deleted at lines 1, 3.");
+	// unchanged lines inside newText belong to the range
+	assert.equal(await edit(file, "a\nB\nc\nD\ne\nf\n", ["b\nc\nd", "B\nc\nD"]), "now at lines 2-4.");
+	// lines that look like a diff, and repeated lines, for which a diff would mark lines 3-5
+	assert.equal(await edit("+1 x\n-2 y\n 3 z\n@@ -1 +1 @@\n", "+1 x\n+9 new\n-9 new\n 3 z\n4\n", ["-2 y", "+9 new\n-9 new"], ["@@ -1 +1 @@", "4"]), "now at lines 2-3, 5.");
+	assert.equal(await edit("f {\n1\n}\n\nh {\n1\n}\n", "f {\n1\n}\n\ng {\n1\n}\n\nh {\n1\n}\n", ["h {", "g {\n1\n}\n\nh {"]), "now at lines 5-9.");
+	// one loose match, next to an exact one; a byte order mark
+	assert.equal(await edit("\uFEFFone  \nsay “hi”  \nx\ny\n", '\uFEFFone  \nsay "ho"\nthere\nx\nY\n', ['say "hi"\n', 'say "ho"\nthere\n'], ["y\n", "Y\n"]), "now at lines 2-3, 5.");
 });
 
 test("edit: a failed call shows the closest lines for every edit not found", async () => {

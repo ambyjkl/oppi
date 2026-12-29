@@ -10,7 +10,7 @@
  *          running (Linux). Runs sequentially, so tool calls in the same message
  *          take effect in order (https://github.com/earendil-works/pi/issues/11950).
  *   read   Pi's read, but an image result names its file.
- *   edit   Pi's multi-edit, but the result shows the changed lines (no bare "success"), and a failed call
+ *   edit   Pi's multi-edit, but the result says at which lines the new text is now, and a failed call
  *          names every edit that was not found, with the closest lines in the file.
  *   write  Pi's write, but the result says what was written.
  *   all    common argument aliases (file_path, cmd, old_string, ...) are accepted; a missing argument is
@@ -40,7 +40,6 @@ const DEFAULT_TIMEOUT_S = num("OPPI_BASH_TIMEOUT", 300);
 const MAX_OUTPUT_CHARS = num("OPPI_MAX_OUTPUT_CHARS", 12_000);
 /** Larger output files are not loaded whole: only this much, half from each end. */
 const MAX_READ_BYTES = 1024 * 1024;
-const EDIT_SNIPPET_CHARS = 3_000;
 const HINT_LINES = 12;
 const MAX_PROCESSES = 20;
 const PROCESS_CHARS = 200;
@@ -384,11 +383,17 @@ function readTool(cwd: string) {
 	};
 }
 
-/** The differences Pi's edit ignores when it looks for oldText. */
+/** Pi's edit matches with LF line endings. */
+const lf = (text: string) => text.replace(/\r\n?/g, "\n");
+const countNewlines = (text: string) => text.split("\n").length - 1;
+/** "line 12" or "lines 12-18, 40" */
+const nameLines = (lines: string[]) => `line${lines.length === 1 && !lines[0].includes("-") ? "" : "s"} ${lines.join(", ")}`;
+
+/** The differences Pi's edit ignores when it looks for oldText. The number of lines stays the same. */
 const loosen = (text: string) =>
 	text
 		.normalize("NFKC")
-		.replace(/[^\S\n]+$/gm, "")
+		.replace(/[^\S\n]+(?=\n|$)/g, "")
 		.replace(/[\u2018\u2019\u201A\u201B]/g, "'")
 		.replace(/[\u201C\u201D\u201E\u201F]/g, '"')
 		.replace(/[\u2010-\u2015\u2212]/g, "-")
@@ -436,13 +441,42 @@ export function closestLines(content: string, oldText: string): string | undefin
 
 /** Pi's error names only the first edit it could not find; this covers all of them. */
 function explainMissingEdits(message: string, content: string, edits: { oldText: string }[]): string {
-	const lf = (text: string) => text.replace(/\r\n?/g, "\n");
 	const file = lf(content);
 	const looseFile = loosen(file);
 	const notes = edits.flatMap(({ oldText }, i) =>
 		looseFile.includes(loosen(lf(oldText))) ? [] : [`edits[${i}] not found. ${closestLines(file, lf(oldText)) ?? "Nothing similar in the file."}`],
 	);
 	return [`${message} No edit was applied.`, ...notes].join("\n");
+}
+
+/**
+ * After a successful edit: the lines of the new file that hold each newText. Not taken from Pi's diff, which
+ * leaves out the lines that newText has in common with oldText and can align repeated lines differently.
+ */
+function describeEdits(content: string, edits: { oldText: string; newText: string }[]): string {
+	// Like Pi: if one edit has no exact match, all are matched in the loosened text.
+	const exact = edits.every(({ oldText }) => lf(content).includes(lf(oldText)));
+	const file = exact ? lf(content) : loosen(lf(content));
+	const found = edits.map((edit) => {
+		const oldText = file.includes(lf(edit.oldText)) ? lf(edit.oldText) : loosen(lf(edit.oldText));
+		return { at: file.indexOf(oldText), oldText, newText: lf(edit.newText) };
+	});
+	const ranges: { start: number; end: number }[] = [];
+	const deletions = new Set<number>();
+	let added = 0; // lines added by the edits before this one
+	for (const { at, oldText, newText } of found.sort((a, b) => a.at - b.at)) {
+		const start = countNewlines(file.slice(0, at)) + 1 + added;
+		const end = start + countLines(newText) - 1;
+		const last = ranges.at(-1);
+		if (newText === "") deletions.add(start);
+		else if (last && start <= last.end) last.end = end; // both on one line
+		else ranges.push({ start, end });
+		added += countNewlines(newText) - countNewlines(oldText);
+	}
+	const parts: string[] = [];
+	if (ranges.length > 0) parts.push(`now at ${nameLines(ranges.map(({ start, end }) => (start === end ? `${start}` : `${start}-${end}`)))}`);
+	if (deletions.size > 0) parts.push(`text deleted at ${nameLines([...deletions].map(String))}`);
+	return parts.join("; ");
 }
 
 const editSchema = Type.Object({
@@ -457,7 +491,7 @@ function editTool(cwd: string) {
 		promptGuidelines: [],
 		parameters: editSchema,
 		description:
-			"Edit one file by exact text replacement. Each edits[].oldText must match exactly once in the original file (keep it small but unique); edits must not overlap. Put all changes to one file in a single call. The result shows the changed lines.",
+			"Edit one file by exact text replacement. Each edits[].oldText must match exactly once in the original file (keep it small but unique); edits must not overlap. Put all changes to one file in a single call. The result says at which lines the new text is now.",
 		prepareArguments: (args: unknown) => {
 			let out = alias(args, PATH_ALIASES) as Record<string, any>;
 			out = alias(out, { old_string: "oldText", new_string: "newText", old_str: "oldText", new_str: "newText", old: "oldText", new: "newText" }) as Record<string, any>;
@@ -484,11 +518,9 @@ function editTool(cwd: string) {
 				if (original === undefined || !(error instanceof Error) || !error.message.startsWith("Could not find ")) throw error;
 				throw new Error(explainMissingEdits(error.message, original, params.edits));
 			}
-			const diff: string = result.details?.diff ?? "";
-			let snippet = diff.length > EDIT_SNIPPET_CHARS ? `${diff.slice(0, EDIT_SNIPPET_CHARS)}\n[... diff cut; read the file to see the rest]` : diff;
-			snippet = snippet ? `\n${snippet}` : "";
-			const n = params.edits?.length ?? 1;
-			return { ...result, content: [{ type: "text", text: `Edited ${params.path} (${n} replacement${n === 1 ? "" : "s"}). Changed lines (- old, + new):${snippet}` }] };
+			const n = params.edits.length;
+			const text = `Edited ${params.path} (${n} replacement${n === 1 ? "" : "s"}), ${describeEdits(original!, params.edits)}.`;
+			return { ...result, content: [{ type: "text", text }] };
 		},
 	};
 }

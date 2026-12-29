@@ -19,7 +19,7 @@ Leaderboard: unattended runs, often with smaller models. The parts specific to t
 | Long `bash` output | Last 2,000 lines / 50 KB | 12,000 chars: 1/3 head, 2/3 tail. Full output in `/tmp/<session id>/tool-output/` |
 | Progress bars | Every `\r` frame | Last frame of each line |
 | `read` of an image | `Read image file [image/png]` | `Image chart.png [image/png]` |
-| `edit` result | `Successfully replaced 2 block(s)` | Diff with line numbers, up to 3,000 chars |
+| `edit` result | `Successfully replaced 2 block(s)` | `Edited f.ts (2 replacements), now at lines 12-18, 40-41.` |
 | Failed `edit` | Names the first edit not found | Names every one, with the closest lines in the file |
 | `write` result | `Successfully wrote to f` | Adds line and byte counts |
 | Arguments | Exact names | Common aliases too (`file_path`, `cmd`, `old_string`, ...); a missing argument lists every parameter |
