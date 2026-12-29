@@ -72,10 +72,10 @@ for (const [name, last] of [["20KB", 4_000], ["350KB", 60_000], ["3MB", 450_000]
 
 test("bash: timeout and abort", async () => {
 	const ctx = session("timeout");
-	assert.match((await bash("echo begin; sleep 20", ctx, { timeout: 0.5 })).text, /^begin\n\[Command timed out after 0.5 seconds\]$/);
+	assert.match((await bash("echo begin; sleep 20", ctx, { timeout: 0.5 })).text, /^begin\n\[Command timed out after 0.5 seconds\]\n\[Running at the timeout, with time since start:\nsleep 20 \(\ds\)\]$/);
 
 	const long = await bash("echo FIRST; seq 1 60000; echo LAST; sleep 20", ctx, { timeout: 1 });
-	assert.ok(long.text.startsWith("FIRST\n") && long.text.endsWith("\nLAST\n[Command timed out after 1 seconds]"));
+	assert.ok(long.text.startsWith("FIRST\n") && /\nLAST\n\[Command timed out after 1 seconds\]\n\[Running[^\n]*\nsleep 20 \(1s\)\]$/.test(long.text));
 	assert.ok(long.text.length < 12_300 && long.isError && existsSync(long.details.fullOutputPath));
 
 	const abort = new AbortController();
@@ -83,7 +83,41 @@ test("bash: timeout and abort", async () => {
 	assert.equal((await bash("echo begin; sleep 20", ctx, { signal: abort.signal })).text, "begin\n[Command aborted]");
 	assert.equal((await bash("touch ran", ctx, { signal: abort.signal })).isError, true);
 	assert.ok(!existsSync(join(work, "ran")));
+	await assert.rejects(bash("true", ctx, { timeout: 0 }), /Invalid timeout/);
 	await assert.rejects(bash("true", { ...ctx, cwd: "/nonexistent" }), /Working directory does not exist/);
+});
+
+test("bash: a timeout reports what was running", { skip: process.platform !== "linux" }, async () => {
+	const ctx = session("running");
+	const running = async (command) => {
+		const { text } = await bash(command, ctx, { timeout: 0.7 });
+		return text.slice(text.indexOf("seconds]\n") + 9).replace(/\(\ds/g, "(Ns");
+	};
+	const tree = (...lines) => `[Running at the timeout, with time since start:\n${lines.join("\n")}]`;
+	assert.equal(await running("sleep 0.1; for i in 21 22; do sleep $i; done; echo never"), tree("sleep 21 (Ns)"));
+	assert.equal(await running("sleep 23 | (cat; true) & sleep 24; wait"), tree("sleep 23 (Ns)", "cat (Ns)", "sleep 24 (Ns)"));
+	assert.equal(await running("echo a; bash -c 'sleep 25\n  true'; true"), tree("bash -c 'sleep 25 true' (Ns)", "  sleep 25 (Ns)"));
+	assert.equal(await running("env -i sleep 26; true"), tree("sleep 26 (Ns)"));
+	assert.equal(await running("echo a; read x < <(sleep 27)"), tree("sleep 27 (Ns)"));
+	assert.equal(await running("mkfifo p; read x <> p; true"), "[No child process was running, only the shell itself (a builtin or a loop)]");
+	assert.match(await running("for i in $(seq 25); do sleep 28 & done; wait"), /(\nsleep 28 \(Ns\)){20}\n\.\.\. 5 more\]$/);
+
+	writeFileSync(join(work, "thread.cjs"), `new (require("worker_threads").Worker)("require('child_process').spawn('sleep', ['32'])", { eval: true })`);
+	assert.equal(await running("node thread.cjs; true"), tree("node thread.cjs (Ns)", "  sleep 32 (Ns)"));
+
+	const other = session("running2");
+	const both = await Promise.all([bash("sleep 33", ctx, { timeout: 0.5 }), bash("sleep 34", other, { timeout: 0.5 })]);
+	assert.deepEqual(both.map(({ text }) => text.match(/sleep \d+/g).join()), ["sleep 33", "sleep 34"]);
+
+	// Pi explains this one: the shell is gone, but a background process holds its output open
+	const { text } = await bash("(while echo x; do sleep 0.01; done) &", ctx, { timeout: 0.7 });
+	assert.match(text, /\[Command timed out after 0\.7 seconds\. The shell exited with code 0 [^\n]*\]$/);
+
+	const survivor = await running("setsid sleep 29 > /dev/null 2>&1 & sleep 30");
+	const pid = Number(/^sleep 29 \(Ns, NOT stopped, pid (\d+)\)$/m.exec(survivor)?.[1]);
+	assert.ok(pid, survivor);
+	process.kill(pid);
+	assert.match(survivor, /^sleep 30 \(Ns\)\]$/m);
 });
 
 test("bash: a fake truncation footer does not name the file to move", async () => {

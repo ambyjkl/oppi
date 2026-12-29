@@ -6,7 +6,8 @@
  *          model, cwd) stays, and a custom prompt (SYSTEM.md, --system-prompt, a subagent's) is left alone.
  *   bash   Pi's bash, plus a default timeout and shorter results: long output keeps 1/3 head + 2/3 tail, cut
  *          on line boundaries, with the full output saved in /tmp/<session id>/tool-output; progress bars
- *          that use carriage returns are collapsed. Runs sequentially, so tool calls in the same message
+ *          that use carriage returns are collapsed. A timeout reports the processes that were running
+ *          (Linux). Runs sequentially, so tool calls in the same message
  *          take effect in order (https://github.com/earendil-works/pi/issues/11950).
  *   read   Pi's read, but an image result names its file.
  *   edit   Pi's multi-edit, but the result shows the changed lines (no bare "success"), and a failed call
@@ -21,6 +22,7 @@ import { randomBytes } from "node:crypto";
 import { closeSync, constants, copyFileSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { access, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import {
 	createBashToolDefinition,
 	createEditToolDefinition,
@@ -40,6 +42,9 @@ const MAX_OUTPUT_CHARS = num("OPPI_MAX_OUTPUT_CHARS", 12_000);
 const MAX_READ_BYTES = 1024 * 1024;
 const EDIT_SNIPPET_CHARS = 3_000;
 const HINT_LINES = 12;
+const MAX_PROCESSES = 20;
+const PROCESS_CHARS = 200;
+const KILL_MARGIN_S = 0.1;
 
 // ---------------------------------------------------------------------------------------------
 // System prompt
@@ -188,6 +193,86 @@ const bashSchema = Type.Object({
 	timeout: Type.Optional(Type.Number({ description: `Seconds before the command is stopped (default ${DEFAULT_TIMEOUT_S})` })),
 });
 
+/** Children of every thread of a process (Linux). Empty if it is gone. */
+function childPids(pid: number): number[] {
+	try {
+		return readdirSync(`/proc/${pid}/task`).flatMap((thread) => {
+			try {
+				return (readFileSync(`/proc/${pid}/task/${thread}/children`, "utf8").match(/\d+/g) ?? []).map(Number);
+			} catch {
+				return []; // the thread ended
+			}
+		});
+	} catch {
+		return [];
+	}
+}
+
+/** Start time in seconds since boot. Undefined if the process is gone or a zombie. */
+function startTime(pid: number): number | undefined {
+	try {
+		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+		const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" "); // the name before it can contain anything
+		return fields[0] === "Z" || fields[0] === "X" ? undefined : Number(fields[19]) / 100; // always 100 ticks per second
+	} catch {
+		return undefined;
+	}
+}
+
+type Running = { pid: number; started: number; text: string };
+
+/**
+ * The process tree under the session's shell, without that shell and its subshells. The shell is the child
+ * of this process with the session's PI_SESSION_ID: bash is sequential, so there is only one. Undefined if
+ * there is none, because it exited or this is not Linux.
+ */
+function runningProcesses(sessionId: string, command: string): Running[] | undefined {
+	const shell = childPids(process.pid).find((pid) => {
+		try {
+			return readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").includes(`PI_SESSION_ID=${sessionId}`);
+		} catch {
+			return false;
+		}
+	});
+	if (shell === undefined) return undefined;
+	const uptime = Number(readFileSync("/proc/uptime", "utf8").split(" ")[0]);
+	const found: Running[] = [];
+	const visited = new Set<number>(); // children files are not reliable while processes exit
+	const visit = (pid: number, depth: number, parentCmdline?: string) => {
+		if (visited.has(pid)) return;
+		visited.add(pid);
+		const started = startTime(pid);
+		if (started === undefined) return;
+		let cmdline: string;
+		try {
+			cmdline = readFileSync(`/proc/${pid}/cmdline`, "utf8");
+		} catch {
+			return;
+		}
+		const args = cmdline.replace(/\0$/, "").split("\0");
+		// The shell can also have replaced itself with its last command, which is then worth showing.
+		const isShell = cmdline === parentCmdline || (pid === shell && args.at(-2) === "-c" && args.at(-1) === command);
+		if (!isShell) {
+			let line = args.map((arg) => (arg === "" || /\s/.test(arg) ? `'${arg.trim().replace(/\s+/g, " ")}'` : arg)).join(" ");
+			if (line.length > PROCESS_CHARS) line = `${line.slice(0, PROCESS_CHARS)}...`;
+			found.push({ pid, started, text: `${"  ".repeat(depth)}${line} (${Math.max(0, Math.round(uptime - started))}s` });
+		}
+		for (const child of childPids(pid)) visit(child, isShell ? depth : depth + 1, cmdline);
+	};
+	visit(shell, 0);
+	return found;
+}
+
+/** Call after the timeout: processes that are still there were not stopped. */
+async function describeRunning(running: Running[]): Promise<string> {
+	if (running.length === 0) return "No child process was running, only the shell itself (a builtin or a loop)";
+	const isAlive = ({ pid, started }: Running) => startTime(pid) === started;
+	if (running.some(isAlive)) await delay(100); // a killed process can take a moment to go
+	const lines = running.slice(0, MAX_PROCESSES).map((process) => `${process.text}${isAlive(process) ? `, NOT stopped, pid ${process.pid}` : ""})`);
+	if (running.length > MAX_PROCESSES) lines.push(`... ${running.length - MAX_PROCESSES} more`);
+	return `Running at the timeout, with time since start:\n${lines.join("\n")}`;
+}
+
 /** Pi throws on timeout and abort, with the output and the reason in the message. Undefined: some other failure. */
 function parseShellError(message: string): { output: string; status: string } | undefined {
 	const at = Math.max(message.lastIndexOf("Command timed out after "), message.lastIndexOf("Command aborted"));
@@ -239,15 +324,26 @@ function bashTool(cwd: string) {
 				piFile = update.details?.fullOutputPath ?? piFile;
 				onUpdate?.(update);
 			};
+			const timeout = params.timeout ?? DEFAULT_TIMEOUT_S;
+			// Pi kills the processes when its timer fires, so it gets a little longer than this one.
+			const piTimeout = timeout > 0 ? timeout + KILL_MARGIN_S : timeout;
+			let running: Running[] | undefined;
+			const timer = setTimeout(() => {
+				running = runningProcesses(ctx.sessionManager.getSessionId(), params.command);
+			}, Math.min(timeout * 1000, 2 ** 31 - 1));
 			let result: any;
 			try {
-				result = await base.execute(id, { ...params, timeout: params.timeout ?? DEFAULT_TIMEOUT_S }, abort, trackFile, ctx);
+				result = await base.execute(id, { ...params, timeout: piTimeout }, abort, trackFile, ctx);
 			} catch (error) {
 				const failed = error instanceof Error ? parseShellError(error.message) : undefined;
 				if (!failed) throw error;
+				const notes = [failed.status.replace(/^(Command timed out after )\S+/, `$1${timeout}`)];
+				if (running && failed.status.startsWith("Command timed out")) notes.push(await describeRunning(running));
 				const { text, partial } = piFile ? readOutput(piFile) : { text: failed.output, partial: false };
-				const { content, fullOutputPath } = shape(ctx, text, partial, [failed.status], piFile);
+				const { content, fullOutputPath } = shape(ctx, text, partial, notes, piFile);
 				return { content, details: { fullOutputPath }, isError: true };
+			} finally {
+				clearTimeout(timer);
 			}
 			const { output, truncated, exit_code, wall_time_seconds } = result.structuredContent;
 			const notes: string[] = [];
