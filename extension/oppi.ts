@@ -46,14 +46,7 @@ const EDIT_SNIPPET_CHARS = 3_000;
 
 export function systemPrompt(cwd: string, contextFiles: { path: string; content: string }[] = []): string {
 	const parts = [
-		`You are oppi, an autonomous coding agent working in a terminal. No one will answer questions: work until the task is fully done, verify the result, then reply with a short summary.
-
-Tools: bash, read, edit, write.
-- bash: each call runs in a fresh shell in ${cwd} (cd does not carry over). A command is stopped after ${DEFAULT_TIMEOUT_S}s unless you pass a larger timeout (seconds). Output over ${MAX_OUTPUT_CHARS} chars keeps its start and end; the full output is saved to a file.
-- Start servers and long jobs in the background: nohup CMD > /tmp/NAME.log 2>&1 & . They keep running after the call returns and after you finish.
-- read: view a file (offset/limit for long ones) or an image.
-- edit: exact-text replacements in one file; put several changes to a file in one call.
-- write: create or overwrite a file.
+		`You are an autonomous coding agent working in a terminal. Work until task fully done, verify results meets every requirement, then reply with short summary. Make reasonable assumptions on minor points and state them. Ask only when the answer would materially change the work, or before destructive or irreversible actions.
 
 Use the facts the task and its files give you (dates, versions, paths, data) over your own assumptions.`,
 	];
@@ -291,7 +284,7 @@ function bashTool() {
 	return {
 		name: "bash",
 		label: "bash",
-		description: `Run a bash command in a fresh shell in the working directory and return its combined stdout and stderr. Stopped after ${DEFAULT_TIMEOUT_S}s unless timeout is set; background jobs (cmd > log 2>&1 &) keep running. Output over ${MAX_OUTPUT_CHARS} chars keeps the start and end, and the full output is saved to a file.`,
+		description: `Run in fresh shell in cwd; return combined stdout+err. Only foreground stopped after ${DEFAULT_TIMEOUT_S}s by default. Output over ${MAX_OUTPUT_CHARS} chars keeps start and end, full output is saved to a file.`,
 		promptSnippet: "Run bash commands",
 		parameters: bashSchema,
 		prepareArguments: (args: unknown) => {
@@ -322,7 +315,7 @@ function bashTool() {
 			if (run.aborted) notes.push("[command aborted]");
 			else if (run.timedOut)
 				notes.push(
-					`[timed out after ${formatSeconds(timeoutS)}: the command was stopped; background jobs it started are still running. If it needs longer, run it again with a larger timeout (seconds), or in the background (nohup CMD > /tmp/NAME.log 2>&1 &) and check the log.]`,
+					`[timed out after ${formatSeconds(timeoutS)}]`,
 				);
 			else if (run.exitCode !== 0) notes.push(run.exitCode === null ? `[killed by ${run.signal}]` : `[exit code ${run.exitCode}]`);
 			if (!run.timedOut && run.seconds >= 30) notes.push(`[took ${formatSeconds(run.seconds)}]`);
@@ -342,7 +335,7 @@ function readTool(cwd: string) {
 	return {
 		...base,
 		description:
-			"Read a text file (up to 2000 lines or 50KB per call; use offset/limit for more) or an image (jpg, png, gif, webp, bmp), which is returned with its path.",
+			"Read text (up to 2000 lines or 50KB per call; use offset/limit for more) or image (jpg, png, gif, webp, bmp), which is returned with its path.",
 		prepareArguments: (args: unknown) =>
 			requireArgs("read", alias(args, { ...PATH_ALIASES, start_line: "offset", line: "offset", lines: "limit", max_lines: "limit" }), { path: "string", offset: "first line, 1-based", limit: "number of lines" }, ["path"]),
 		async execute(id: string, params: any, abort: any, onUpdate: any, ctx: any) {
